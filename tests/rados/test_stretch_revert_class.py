@@ -37,6 +37,8 @@ class StretchMode:
         self.tiebreaker_mon_site_name = kwargs.get(
             "tiebreaker_mon_site_name", "tiebreaker"
         )
+        self.rhbuild = kwargs.get("rhbuild", None)
+        self.client_node = kwargs.get("client_node", None)
         self.tiebreaker_mon = self.get_tiebreaker_mon()
         self.pool_obj = kwargs.get("pool_obj")
         self.custom_crush_rule = {}
@@ -52,8 +54,6 @@ class StretchMode:
         self.site_1_name = None
         self.site_2_name = None
         self.segregate_hosts_based_on_stretch_bucket()
-
-        self.client_node = kwargs.get("client_node", None)
 
         self.site_1_mon_hosts = list()
         self.site_2_mon_hosts = list()
