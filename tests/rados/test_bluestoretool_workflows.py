@@ -411,6 +411,8 @@ def run(ceph_cluster, **kw):
                     else pattern_list.append("DEV/LEV")
                 )
             for pattern in pattern_list:
+                if get_rhbuild_major_version(rhbuild) > 8:
+                    pattern = pattern.lower()
                 assert (
                     pattern in out
                 ), f"{pattern} not found in bluefs stats output for build {rhbuild}"

@@ -301,6 +301,46 @@ tests:
       desc: OSD redeployment tests - lvm data, db and wal device - CLI
 
   - test:
+      name: 9 - OSD redeployment tests - physical data and db device method lvm - spec file
+      module: osd_deploy_tests.py
+      polarion-id: CEPH-83632255
+      config:
+        deployment_type: spec
+        test_scenarios:
+          - scenario9
+      desc: OSD redeployment tests - physical data and db device with method lvm - spec file
+
+  - test:
+      name: 10 - OSD redeployment tests - physical data, db and wal device method lvm - spec file
+      module: osd_deploy_tests.py
+      polarion-id: CEPH-83632255
+      config:
+        deployment_type: spec
+        test_scenarios:
+          - scenario10
+      desc: OSD redeployment tests - physical data, db and wal device with method lvm - spec file
+
+  - test:
+      name: Case9_CLI - OSD redeployment tests - physical data and db device method lvm
+      module: osd_deploy_tests.py
+      polarion-id: CEPH-83632255
+      config:
+        deployment_type: cli
+        test_scenarios:
+          - scenario9
+      desc: OSD redeployment tests - physical data and db device with method lvm - CLI
+
+  - test:
+      name: Case10_CLI - OSD redeployment tests - physical data, db and wal device method lvm
+      module: osd_deploy_tests.py
+      polarion-id: CEPH-83632255
+      config:
+        deployment_type: cli
+        test_scenarios:
+          - scenario10
+      desc: OSD redeployment tests - physical data, db and wal device with method lvm - CLI
+
+  - test:
       name: Remove the added backup host node5
       desc: Remove the added backup host node5
       module: test_hosts.py

@@ -368,11 +368,14 @@ def run(ceph_cluster, **kw):
                 ceph_version=ceph_version,
                 rados_obj=rados_obj,
             ).execute()
+            # Host FD: ok-to-upgrade selects OSDs from the host of the first OSD
+            # in the crush bucket, not necessarily host0.
+            osds_ok_rack = get_osds_on_same_host(all_osds_rack1[0], rados_obj)
             expected = OsdOkToUpgradeCommandOutput(
                 ok_to_upgrade=True,
                 all_osds_upgraded=False,
                 osds_in_crush_bucket=all_osds_rack1,
-                osds_ok_to_upgrade=all_osds_host0,
+                osds_ok_to_upgrade=osds_ok_rack,
                 osds_upgraded=[],
                 bad_no_version=[],
             )
@@ -401,11 +404,12 @@ def run(ceph_cluster, **kw):
                 ceph_version=ceph_version,
                 rados_obj=rados_obj,
             ).execute()
+            osds_ok_chassis = get_osds_on_same_host(all_osds_chassis1[0], rados_obj)
             expected = OsdOkToUpgradeCommandOutput(
                 ok_to_upgrade=True,
                 all_osds_upgraded=False,
                 osds_in_crush_bucket=all_osds_chassis1,
-                osds_ok_to_upgrade=all_osds_host0,
+                osds_ok_to_upgrade=osds_ok_chassis,
                 osds_upgraded=[],
                 bad_no_version=[],
             )
@@ -1038,11 +1042,14 @@ def run(ceph_cluster, **kw):
                 rados_obj=rados_obj,
                 max=100,
             ).execute()
+            # Chassis FD (1 host per chassis): select OSDs from the host of the
+            # first OSD in the rack crush bucket, not a hardcoded chassis/host.
+            osds_ok_rack = get_osds_on_same_host(all_osds_rack1[0], rados_obj)
             expected = OsdOkToUpgradeCommandOutput(
                 ok_to_upgrade=True,
                 all_osds_upgraded=False,
                 osds_in_crush_bucket=all_osds_rack1,
-                osds_ok_to_upgrade=all_osds_chassis1,
+                osds_ok_to_upgrade=osds_ok_rack,
                 osds_upgraded=[],
                 bad_no_version=[],
             )
@@ -1233,12 +1240,14 @@ def run(ceph_cluster, **kw):
                 rados_obj=rados_obj,
                 max=MAX_FLAG_LARGE,
             ).execute()
-
+            # Host FD: ok-to-upgrade selects OSDs from the host of the first OSD
+            # in the crush bucket, not necessarily host0.
+            osds_ok_rack = get_osds_on_same_host(all_osds_rack1[0], rados_obj)
             expected = OsdOkToUpgradeCommandOutput(
                 ok_to_upgrade=True,
                 all_osds_upgraded=False,
                 osds_in_crush_bucket=all_osds_rack1,
-                osds_ok_to_upgrade=all_osds_host0,
+                osds_ok_to_upgrade=osds_ok_rack,
                 osds_upgraded=[],
                 bad_no_version=[],
             )
@@ -1254,11 +1263,12 @@ def run(ceph_cluster, **kw):
                 rados_obj=rados_obj,
                 max=MAX_FLAG_LARGE,
             ).execute()
+            osds_ok_chassis = get_osds_on_same_host(all_osds_chassis1[0], rados_obj)
             expected = OsdOkToUpgradeCommandOutput(
                 ok_to_upgrade=True,
                 all_osds_upgraded=False,
                 osds_in_crush_bucket=all_osds_chassis1,
-                osds_ok_to_upgrade=all_osds_host0,
+                osds_ok_to_upgrade=osds_ok_chassis,
                 osds_upgraded=[],
                 bad_no_version=[],
             )
@@ -1697,6 +1707,28 @@ class CrushRule:
             raise Exception("Failed to set crush map binary")
 
         log.info("Modified crush rule failure domains to %s", new_failure_domain)
+
+
+def get_osds_on_same_host(
+    osd_id: int, rados_obj: RadosOrchestrator
+) -> List[int]:
+    """
+    Return all OSD IDs that share a host with the given OSD.
+
+    Used when ok-to-upgrade selects OSDs from the host of the first OSD listed
+    in a multi-host CRUSH bucket (e.g. rack) under a host/chassis failure domain.
+    """
+    host = rados_obj.fetch_host_node(daemon_type="osd", daemon_id=str(osd_id))
+    if host is None:
+        raise Exception(f"Could not find host node for osd.{osd_id}")
+    osds = rados_obj.collect_osd_daemon_ids(host)
+    log.info(
+        "OSDs on same host as osd.%s (%s): %s",
+        osd_id,
+        host.hostname,
+        osds,
+    )
+    return osds
 
 
 def sort_osds_by_increasing_pg_count(

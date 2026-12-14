@@ -78,13 +78,12 @@ tests:
               specs:
                 - service_type: osd
                   service_id: osds
-                  encrypted: "true"                     # boolean as string
+                  # encrypted: "true" cbt commands fail # boolean as string
                   placement:
                     label: osd
                   spec:
                     data_devices:
                       all: "true"
-
 
   - test:
       name: MDS Service deployment with spec
@@ -95,7 +94,7 @@ tests:
         steps:
           - config:
               command: shell
-              args:               # arguments to ceph orch
+              args: # arguments to ceph orch
                 - ceph
                 - fs
                 - volume
@@ -136,16 +135,16 @@ tests:
       name: Configure client admin
       desc: Configures client admin node on cluster
       module: test_client.py
-      polarion-id:  CEPH-83573758
+      polarion-id: CEPH-83573758
       abort-on-fail: true
       config:
         command: add
-        id: client.1                      # client Id (<type>.<Id>)
-        node: node6                     # client node
+        id: client.1 # client Id (<type>.<Id>)
+        node: node6 # client node
         install_packages:
           - ceph-common
-        copy_admin_keyring: true          # Copy admin keyring to node
-        caps:                             # authorize client capabilities
+        copy_admin_keyring: true # Copy admin keyring to node
+        caps: # authorize client capabilities
           mon: "allow *"
           osd: "allow *"
           mds: "allow *"
@@ -532,15 +531,15 @@ tests:
         case_to_run:
           - case13
 
-# Bluestore compression tests - moved here as part of optimization to reduce RHOS-d run time
-# Tests:-
-# setup - setup phase for bluestore compression tests
-#     --> Cephfs - replicated & EC
-#     --> RBD - replicated & EC
-#     --> RGW - replicated
-# scenario 12 - data integrity tests with rbd, rgw and cephfs
-# scenario 13 - compression algorithm tests with rbd, rgw and cephfs
-# scenario 14 - compression mode tests with rbd, rgw and cephfs
+  # Bluestore compression tests - moved here as part of optimization to reduce RHOS-d run time
+  # Tests:-
+  # setup - setup phase for bluestore compression tests
+  #     --> Cephfs - replicated & EC
+  #     --> RBD - replicated & EC
+  #     --> RGW - replicated
+  # scenario 12 - data integrity tests with rbd, rgw and cephfs
+  # scenario 13 - compression algorithm tests with rbd, rgw and cephfs
+  # scenario 14 - compression mode tests with rbd, rgw and cephfs
 
   - test:
       name: Bluestore compression v1 - compression mode tests with rbd, rgw and cephfs

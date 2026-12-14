@@ -8,8 +8,10 @@ This module tests the behavior of OSD deployment with various configurations inc
 - OSD deployment using spec file with lvm data,db and wal device
 - OSD deployment using spec file with raw data and db device
 - OSD deployment using spec file with raw data,db and wal device
-- OSD redeployment workflow with lvm data and db device (remove + zap + redeploy)
-- OSD redeployment workflow with lvm data, db and wal device (remove + zap + redeploy)
+- OSD redeployment workflow with pre-created lvm data and db device (remove + zap + redeploy)
+- OSD redeployment workflow with pre-created lvm data, db and wal device (remove + zap + redeploy)
+- OSD redeployment workflow with physical data and db device using method lvm
+- OSD redeployment workflow with physical data, db and wal device using method lvm
 - Verification of OSD deployment using bluestore tool (show-label)
 - Verification using ceph-volume lvm list
 - Validation of spec attributes in ceph orch ls output
@@ -80,11 +82,20 @@ def run(ceph_cluster, **kw):
             3. Verify new OSDs are part of PGs using ceph pg dump
 
         Redeployment Steps (scenario7, scenario8):
-            1. Deploy OSD with lvm data/db or data/db/wal devices
+            1. Deploy OSD with pre-created lvm data/db or data/db/wal devices
             2. Perform all validation steps (bluestore-tool, orch ls, metadata, lvm list)
             3. Remove OSD using ceph orch osd rm <id> --zap
             4. Wait for OSD removal to complete
-            5. Wait for OSD auto-redeployment (service remains managed)
+            5. Recreate LVM paths and wait for OSD auto-redeployment
+            6. Perform all validation steps again on redeployed OSD
+            7. Verify device configuration is preserved after redeployment
+
+        Redeployment Steps (scenario9, scenario10):
+            1. Deploy OSD with physical data/db or data/db/wal devices using method lvm
+            2. Perform all validation steps (bluestore-tool, orch ls, metadata, lvm list)
+            3. Remove OSD using ceph orch osd rm <id> --zap
+            4. Wait for OSD removal to complete
+            5. Wait for OSD auto-redeployment on the same physical devices
             6. Perform all validation steps again on redeployed OSD
             7. Verify device configuration is preserved after redeployment
 
@@ -1426,6 +1437,584 @@ def run(ceph_cluster, **kw):
 
             log.info("Verified: Device configuration preserved after redeployment")
 
+        if "scenario9" in config.get("test_scenarios", []):
+
+            log.info(
+                "\n =========================================== \n"
+                "   Scenario 9 : OSD redeployment workflow - "
+                "physical data and db device with method lvm"
+                "\n =========================================== \n"
+            )
+
+            if len(device_paths) < 2:
+                raise Exception(
+                    "Scenario 9 requires at least 2 available devices "
+                    f"for data and db, found: {len(device_paths)}"
+                )
+
+            data_device_path = device_paths[0]
+            db_device_path = device_paths[1]
+            log.info(
+                f"Using physical devices - data: {data_device_path}, db: {db_device_path}"
+            )
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 1: Deploy OSD with physical data and db device (method: lvm)"
+                "\n ------------------------------------------- \n"
+            )
+            service_id = "osd_scenario_9" if deployment_type == "spec" else "default"
+            new_osds = deploy_osd(
+                rados_obj=rados_obj,
+                client_node=client_node,
+                target_hostname=target_hostname,
+                data_device_path=data_device_path,
+                initial_osd_list=initial_osd_list,
+                rhbuild=rhbuild,
+                deployment_type=deployment_type,
+                method="lvm",
+                service_id=service_id,
+                db_device_path=db_device_path,
+                db=True,
+                encrypted=encrypted,
+            )
+
+            test_osd_id = new_osds[0]
+            log.info(f"Selected OSD {test_osd_id} for verification")
+
+            osd_host = rados_obj.fetch_host_node(
+                daemon_type="osd", daemon_id=str(test_osd_id)
+            )
+            log.info(f"OSD {test_osd_id} is on host: {osd_host.hostname}")
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 2: Pre-removal validation - ceph-bluestore-tool show-label"
+                "\n ------------------------------------------- \n"
+            )
+            if not validate_bluestore_label(
+                cbt_obj=cbt_obj,
+                osd_id=test_osd_id,
+                service_id=service_id,
+                data_devices=True,
+                db_device=True,
+                wal_device=False,
+            ):
+                log.error("Pre-removal bluestore label validation failed")
+                return 1
+
+            if deployment_type == "cli":
+                log.info("db devices are not added to OSD spec for CLI method")
+            else:
+                log.info(
+                    "\n ------------------------------------------- \n"
+                    "Step 3: Pre-removal validation - OSD spec in 'ceph orch ls'"
+                    "\n ------------------------------------------- \n"
+                )
+                if not validate_orch_ls_spec(
+                    rados_obj=rados_obj,
+                    service_id=service_id,
+                    method="lvm",
+                    data_devices=True,
+                    db_device=True,
+                    wal_device=False,
+                ):
+                    log.error("Pre-removal orch ls spec validation failed")
+                    return 1
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 4: Pre-removal validation - OSD metadata"
+                "\n ------------------------------------------- \n"
+            )
+            if not validate_osd_metadata(
+                rados_obj=rados_obj,
+                osd_id=test_osd_id,
+                service_id=service_id,
+                db_device=True,
+                wal_device=False,
+            ):
+                log.error("Pre-removal OSD metadata validation failed")
+                return 1
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 5: Pre-removal validation - ceph-volume lvm list"
+                "\n ------------------------------------------- \n"
+            )
+            if not validate_lvm_list(
+                cv_obj=cv_obj,
+                osd_host=osd_host,
+                osd_id=test_osd_id,
+                service_id=service_id,
+                data_devices=True,
+                db_device=True,
+                wal_device=False,
+            ):
+                log.error("Pre-removal LVM list validation failed")
+                return 1
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 6: Capture device details before OSD removal"
+                "\n ------------------------------------------- \n"
+            )
+            pre_removal_details = get_osd_device_details(rados_obj, test_osd_id)
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 7: Remove OSD using ceph orch osd rm --zap"
+                "\n ------------------------------------------- \n"
+            )
+            rm_cmd = f"ceph orch osd rm {test_osd_id} --zap"
+            log.info(f"Executing: {rm_cmd}")
+            rados_obj.client.exec_command(sudo=True, cmd=rm_cmd)
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 8: Wait for OSD removal to complete"
+                "\n ------------------------------------------- \n"
+            )
+            if not wait_for_osd_removal(rados_obj, test_osd_id):
+                raise Exception(f"OSD {test_osd_id} removal timed out")
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 9: Refresh device inventory after zap"
+                "\n ------------------------------------------- \n"
+            )
+            time.sleep(15)
+            rados_obj.client.exec_command(
+                sudo=True, cmd="ceph orch device ls --refresh"
+            )
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 10: Wait for OSD redeployment"
+                "\n ------------------------------------------- \n"
+            )
+            osd_list_after_removal = rados_obj.get_osd_list(status="up")
+            log.info(f"OSD list after removal: {osd_list_after_removal}")
+
+            log.info("Service is managed - waiting for cephadm to auto-redeploy OSD")
+            redeployed_osds = wait_for_osd_deployment(
+                rados_obj=rados_obj,
+                osd_list_before=osd_list_after_removal,
+            )
+            if redeployed_osds is None:
+                raise Exception("OSD automatic redeployment timed out")
+
+            new_osds = redeployed_osds
+            test_osd_id = redeployed_osds[0]
+            log.info(f"Redeployed OSD {test_osd_id} for post-redeployment verification")
+
+            osd_host = rados_obj.fetch_host_node(
+                daemon_type="osd", daemon_id=str(test_osd_id)
+            )
+            log.info(f"Redeployed OSD {test_osd_id} is on host: {osd_host.hostname}")
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 11: Post-redeployment validation - ceph-bluestore-tool show-label"
+                "\n ------------------------------------------- \n"
+            )
+            if not validate_bluestore_label(
+                cbt_obj=cbt_obj,
+                osd_id=test_osd_id,
+                service_id=service_id,
+                data_devices=True,
+                db_device=True,
+                wal_device=False,
+            ):
+                log.error("Post-redeployment bluestore label validation failed")
+                return 1
+
+            if deployment_type == "cli":
+                log.info("db devices are not added to OSD spec for CLI method")
+            else:
+                log.info(
+                    "\n ------------------------------------------- \n"
+                    "Step 12: Post-redeployment validation - OSD spec in 'ceph orch ls'"
+                    "\n ------------------------------------------- \n"
+                )
+                if not validate_orch_ls_spec(
+                    rados_obj=rados_obj,
+                    service_id=service_id,
+                    method="lvm",
+                    data_devices=True,
+                    db_device=True,
+                    wal_device=False,
+                ):
+                    log.error("Post-redeployment orch ls spec validation failed")
+                    return 1
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 13: Post-redeployment validation - OSD metadata"
+                "\n ------------------------------------------- \n"
+            )
+            if not validate_osd_metadata(
+                rados_obj=rados_obj,
+                osd_id=test_osd_id,
+                service_id=service_id,
+                db_device=True,
+                wal_device=False,
+            ):
+                log.error("Post-redeployment OSD metadata validation failed")
+                return 1
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 14: Post-redeployment validation - ceph-volume lvm list"
+                "\n ------------------------------------------- \n"
+            )
+            if not validate_lvm_list(
+                cv_obj=cv_obj,
+                osd_host=osd_host,
+                osd_id=test_osd_id,
+                service_id=service_id,
+                data_devices=True,
+                db_device=True,
+                wal_device=False,
+            ):
+                log.error("Post-redeployment LVM list validation failed")
+                return 1
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 15: Verify device configuration preserved after redeployment"
+                "\n ------------------------------------------- \n"
+            )
+            post_redeploy_details = get_osd_device_details(rados_obj, test_osd_id)
+
+            if (
+                pre_removal_details["bluefs_dedicated_db"]
+                != post_redeploy_details["bluefs_dedicated_db"]
+            ):
+                log.error(
+                    f"bluefs_dedicated_db mismatch: "
+                    f"pre={pre_removal_details['bluefs_dedicated_db']}, "
+                    f"post={post_redeploy_details['bluefs_dedicated_db']}"
+                )
+                return 1
+
+            if (
+                pre_removal_details["bluefs_dedicated_wal"]
+                != post_redeploy_details["bluefs_dedicated_wal"]
+            ):
+                log.error(
+                    f"bluefs_dedicated_wal mismatch: "
+                    f"pre={pre_removal_details['bluefs_dedicated_wal']}, "
+                    f"post={post_redeploy_details['bluefs_dedicated_wal']}"
+                )
+                return 1
+
+            if (
+                pre_removal_details["bluefs_single_shared_device"]
+                != post_redeploy_details["bluefs_single_shared_device"]
+            ):
+                log.error(
+                    f"bluefs_single_shared_device mismatch: "
+                    f"pre={pre_removal_details['bluefs_single_shared_device']}, "
+                    f"post={post_redeploy_details['bluefs_single_shared_device']}"
+                )
+                return 1
+
+            log.info("Verified: Device configuration preserved after redeployment")
+
+        if "scenario10" in config.get("test_scenarios", []):
+
+            log.info(
+                "\n =========================================== \n"
+                "   Scenario 10 : OSD redeployment workflow - "
+                "physical data, db and wal device with method lvm"
+                "\n =========================================== \n"
+            )
+
+            if len(device_paths) < 3:
+                raise Exception(
+                    "Scenario 10 requires at least 3 available devices "
+                    f"for data, db and wal, found: {len(device_paths)}"
+                )
+
+            data_device_path = device_paths[0]
+            db_device_path = device_paths[1]
+            wal_device_path = device_paths[2]
+            log.info(
+                f"Using physical devices - data: {data_device_path}, "
+                f"db: {db_device_path}, wal: {wal_device_path}"
+            )
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 1: Deploy OSD with physical data, db and wal device (method: lvm)"
+                "\n ------------------------------------------- \n"
+            )
+            service_id = "osd_scenario_10" if deployment_type == "spec" else "default"
+            new_osds = deploy_osd(
+                rados_obj=rados_obj,
+                client_node=client_node,
+                target_hostname=target_hostname,
+                data_device_path=data_device_path,
+                initial_osd_list=initial_osd_list,
+                rhbuild=rhbuild,
+                deployment_type=deployment_type,
+                method="lvm",
+                service_id=service_id,
+                db_device_path=db_device_path,
+                wal_device_path=wal_device_path,
+                db=True,
+                wal=True,
+                encrypted=encrypted,
+            )
+
+            test_osd_id = new_osds[0]
+            log.info(f"Selected OSD {test_osd_id} for verification")
+
+            osd_host = rados_obj.fetch_host_node(
+                daemon_type="osd", daemon_id=str(test_osd_id)
+            )
+            log.info(f"OSD {test_osd_id} is on host: {osd_host.hostname}")
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 2: Pre-removal validation - ceph-bluestore-tool show-label"
+                "\n ------------------------------------------- \n"
+            )
+            if not validate_bluestore_label(
+                cbt_obj=cbt_obj,
+                osd_id=test_osd_id,
+                service_id=service_id,
+                data_devices=True,
+                db_device=True,
+                wal_device=True,
+            ):
+                log.error("Pre-removal bluestore label validation failed")
+                return 1
+
+            if deployment_type == "cli":
+                log.info(
+                    "db devices and wal devices are not added to OSD spec for CLI method"
+                )
+            else:
+                log.info(
+                    "\n ------------------------------------------- \n"
+                    "Step 3: Pre-removal validation - OSD spec in 'ceph orch ls'"
+                    "\n ------------------------------------------- \n"
+                )
+                if not validate_orch_ls_spec(
+                    rados_obj=rados_obj,
+                    service_id=service_id,
+                    method="lvm",
+                    data_devices=True,
+                    db_device=True,
+                    wal_device=True,
+                ):
+                    log.error("Pre-removal orch ls spec validation failed")
+                    return 1
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 4: Pre-removal validation - OSD metadata"
+                "\n ------------------------------------------- \n"
+            )
+            if not validate_osd_metadata(
+                rados_obj=rados_obj,
+                osd_id=test_osd_id,
+                service_id=service_id,
+                db_device=True,
+                wal_device=True,
+            ):
+                log.error("Pre-removal OSD metadata validation failed")
+                return 1
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 5: Pre-removal validation - ceph-volume lvm list"
+                "\n ------------------------------------------- \n"
+            )
+            if not validate_lvm_list(
+                cv_obj=cv_obj,
+                osd_host=osd_host,
+                osd_id=test_osd_id,
+                service_id=service_id,
+                data_devices=True,
+                db_device=True,
+                wal_device=True,
+            ):
+                log.error("Pre-removal LVM list validation failed")
+                return 1
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 6: Capture device details before OSD removal"
+                "\n ------------------------------------------- \n"
+            )
+            pre_removal_details = get_osd_device_details(rados_obj, test_osd_id)
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 7: Remove OSD using ceph orch osd rm --zap"
+                "\n ------------------------------------------- \n"
+            )
+            rm_cmd = f"ceph orch osd rm {test_osd_id} --zap"
+            log.info(f"Executing: {rm_cmd}")
+            rados_obj.client.exec_command(sudo=True, cmd=rm_cmd)
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 8: Wait for OSD removal to complete"
+                "\n ------------------------------------------- \n"
+            )
+            if not wait_for_osd_removal(rados_obj, test_osd_id):
+                raise Exception(f"OSD {test_osd_id} removal timed out")
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 9: Refresh device inventory after zap"
+                "\n ------------------------------------------- \n"
+            )
+            time.sleep(15)
+            rados_obj.client.exec_command(
+                sudo=True, cmd="ceph orch device ls --refresh"
+            )
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 10: Wait for OSD redeployment"
+                "\n ------------------------------------------- \n"
+            )
+            osd_list_after_removal = rados_obj.get_osd_list(status="up")
+            log.info(f"OSD list after removal: {osd_list_after_removal}")
+
+            log.info("Service is managed - waiting for cephadm to auto-redeploy OSD")
+            redeployed_osds = wait_for_osd_deployment(
+                rados_obj=rados_obj,
+                osd_list_before=osd_list_after_removal,
+            )
+            if redeployed_osds is None:
+                raise Exception("OSD automatic redeployment timed out")
+
+            new_osds = redeployed_osds
+            test_osd_id = redeployed_osds[0]
+            log.info(f"Redeployed OSD {test_osd_id} for post-redeployment verification")
+
+            osd_host = rados_obj.fetch_host_node(
+                daemon_type="osd", daemon_id=str(test_osd_id)
+            )
+            log.info(f"Redeployed OSD {test_osd_id} is on host: {osd_host.hostname}")
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 11: Post-redeployment validation - ceph-bluestore-tool show-label"
+                "\n ------------------------------------------- \n"
+            )
+            if not validate_bluestore_label(
+                cbt_obj=cbt_obj,
+                osd_id=test_osd_id,
+                service_id=service_id,
+                data_devices=True,
+                db_device=True,
+                wal_device=True,
+            ):
+                log.error("Post-redeployment bluestore label validation failed")
+                return 1
+
+            if deployment_type == "cli":
+                log.info(
+                    "db devices and wal devices are not added to OSD spec for CLI method"
+                )
+            else:
+                log.info(
+                    "\n ------------------------------------------- \n"
+                    "Step 12: Post-redeployment validation - OSD spec in 'ceph orch ls'"
+                    "\n ------------------------------------------- \n"
+                )
+                if not validate_orch_ls_spec(
+                    rados_obj=rados_obj,
+                    service_id=service_id,
+                    method="lvm",
+                    data_devices=True,
+                    db_device=True,
+                    wal_device=True,
+                ):
+                    log.error("Post-redeployment orch ls spec validation failed")
+                    return 1
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 13: Post-redeployment validation - OSD metadata"
+                "\n ------------------------------------------- \n"
+            )
+            if not validate_osd_metadata(
+                rados_obj=rados_obj,
+                osd_id=test_osd_id,
+                service_id=service_id,
+                db_device=True,
+                wal_device=True,
+            ):
+                log.error("Post-redeployment OSD metadata validation failed")
+                return 1
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 14: Post-redeployment validation - ceph-volume lvm list"
+                "\n ------------------------------------------- \n"
+            )
+            if not validate_lvm_list(
+                cv_obj=cv_obj,
+                osd_host=osd_host,
+                osd_id=test_osd_id,
+                service_id=service_id,
+                data_devices=True,
+                db_device=True,
+                wal_device=True,
+            ):
+                log.error("Post-redeployment LVM list validation failed")
+                return 1
+
+            log.info(
+                "\n ------------------------------------------- \n"
+                "Step 15: Verify device configuration preserved after redeployment"
+                "\n ------------------------------------------- \n"
+            )
+            post_redeploy_details = get_osd_device_details(rados_obj, test_osd_id)
+
+            if (
+                pre_removal_details["bluefs_dedicated_db"]
+                != post_redeploy_details["bluefs_dedicated_db"]
+            ):
+                log.error(
+                    f"bluefs_dedicated_db mismatch: "
+                    f"pre={pre_removal_details['bluefs_dedicated_db']}, "
+                    f"post={post_redeploy_details['bluefs_dedicated_db']}"
+                )
+                return 1
+
+            if (
+                pre_removal_details["bluefs_dedicated_wal"]
+                != post_redeploy_details["bluefs_dedicated_wal"]
+            ):
+                log.error(
+                    f"bluefs_dedicated_wal mismatch: "
+                    f"pre={pre_removal_details['bluefs_dedicated_wal']}, "
+                    f"post={post_redeploy_details['bluefs_dedicated_wal']}"
+                )
+                return 1
+
+            if (
+                pre_removal_details["bluefs_single_shared_device"]
+                != post_redeploy_details["bluefs_single_shared_device"]
+            ):
+                log.error(
+                    f"bluefs_single_shared_device mismatch: "
+                    f"pre={pre_removal_details['bluefs_single_shared_device']}, "
+                    f"post={post_redeploy_details['bluefs_single_shared_device']}"
+                )
+                return 1
+
+            log.info("Verified: Device configuration preserved after redeployment")
+
         if compressed:
             log.info(
                 "\n =========================================== \n"
@@ -2113,8 +2702,8 @@ def validate_osd_metadata(
 def wait_for_osd_deployment(
     rados_obj,
     osd_list_before,
-    max_retries=12,
-    retry_interval=30,
+    max_retries=6,
+    retry_interval=300,
 ):
     """
     Wait for new OSD(s) to be deployed and come up.
@@ -2301,8 +2890,7 @@ def deploy_osd(
         if wal:
             osd_spec["wal_devices"] = {"paths": [wal_device_path]}
 
-        if method == "raw":
-            osd_spec["method"] = "raw"
+        osd_spec["method"] = method
 
         if encrypted:
             osd_spec["encrypted"] = "true"
@@ -2337,8 +2925,7 @@ def deploy_osd(
         if encrypted:
             deploy_cmd += ",encrypted=true"
 
-        if method == "raw":
-            deploy_cmd += " raw"
+        deploy_cmd += f" {method}"
 
         log.info(f"Running OSD deploy command: {deploy_cmd}")
         _out, _err, _exit, _time = client_node.exec_command(
