@@ -315,7 +315,7 @@ Step 12): Remove all offline hosts from DC3 bucket""")
             )
 
         # wait till daemon is in running state
-        for _ in range(3):
+        for _ in range(5):
             try:
                 if wait_for_daemon_status(rados_obj, "mon", dc2_hosts[0], "running"):
                     log.info(

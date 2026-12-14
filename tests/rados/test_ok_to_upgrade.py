@@ -2,7 +2,7 @@ import random
 import re
 import string
 import time
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
 from looseversion import LooseVersion
 
@@ -251,11 +251,10 @@ def run(ceph_cluster, **kw):
             )
             rados_obj.wait_for_clean_pg_sets()
 
-            all_osds_rack1, all_osds_chassis = (
-                select_chassis_osds_for_rack_ok_to_upgrade("rack1", rados_obj)
+            all_osds_rack1, all_osds_chassis = select_osds_for_rack_ok_to_upgrade(
+                "rack1", rados_obj, "chassis"
             )
             all_osds_chassis1 = rados_obj.collect_osd_daemon_ids("chassis1")
-
             all_osds_host0 = rados_obj.collect_osd_daemon_ids(host0)
             osd_id = all_osds_host0[0]
 
@@ -356,12 +355,17 @@ def run(ceph_cluster, **kw):
             )
             rados_obj.wait_for_clean_pg_sets()
 
-            all_osds_rack1 = rados_obj.collect_osd_daemon_ids("rack1")
-
             all_osds_host0 = rados_obj.collect_osd_daemon_ids(host0)
             all_osds_chassis1 = rados_obj.collect_osd_daemon_ids("chassis1")
-
             osd_id = all_osds_host0[0]
+
+            all_osds_rack1, all_osds_host = select_osds_for_rack_ok_to_upgrade(
+                "rack1", rados_obj, "host"
+            )
+            # Host FD: chassis ok-to-upgrade selects one host under that chassis
+            _, all_osds_host_in_chassis1 = select_osds_for_rack_ok_to_upgrade(
+                "chassis1", rados_obj, "host"
+            )
 
             log.info("Step 2: Run ok-to-upgrade for rack bucket and verify output")
             rados_obj.wait_for_clean_pg_sets()
@@ -370,14 +374,11 @@ def run(ceph_cluster, **kw):
                 ceph_version=ceph_version,
                 rados_obj=rados_obj,
             ).execute()
-            # Host FD: ok-to-upgrade selects OSDs from the host of the first OSD
-            # in the crush bucket, not necessarily host0.
-            osds_ok_rack = get_osds_on_same_host(all_osds_rack1[0], rados_obj)
             expected = OsdOkToUpgradeCommandOutput(
                 ok_to_upgrade=True,
                 all_osds_upgraded=False,
                 osds_in_crush_bucket=all_osds_rack1,
-                osds_ok_to_upgrade=osds_ok_rack,
+                osds_ok_to_upgrade=all_osds_host,
                 osds_upgraded=[],
                 bad_no_version=[],
             )
@@ -406,12 +407,11 @@ def run(ceph_cluster, **kw):
                 ceph_version=ceph_version,
                 rados_obj=rados_obj,
             ).execute()
-            osds_ok_chassis = get_osds_on_same_host(all_osds_chassis1[0], rados_obj)
             expected = OsdOkToUpgradeCommandOutput(
                 ok_to_upgrade=True,
                 all_osds_upgraded=False,
                 osds_in_crush_bucket=all_osds_chassis1,
-                osds_ok_to_upgrade=osds_ok_chassis,
+                osds_ok_to_upgrade=all_osds_host_in_chassis1,
                 osds_upgraded=[],
                 bad_no_version=[],
             )
@@ -993,8 +993,8 @@ def run(ceph_cluster, **kw):
 
             all_osds_host0 = rados_obj.collect_osd_daemon_ids(host0)
             osd_id = all_osds_host0[0]
-            all_osds_rack1, all_osds_chassis = (
-                select_chassis_osds_for_rack_ok_to_upgrade("rack1", rados_obj)
+            all_osds_rack1, all_osds_chassis = select_osds_for_rack_ok_to_upgrade(
+                "rack1", rados_obj, "chassis"
             )
             all_osds_chassis1 = rados_obj.collect_osd_daemon_ids("chassis1")
 
@@ -1046,9 +1046,6 @@ def run(ceph_cluster, **kw):
                 rados_obj=rados_obj,
                 max=100,
             ).execute()
-            # Chassis FD (1 host per chassis): select OSDs from the host of the
-            # first OSD in the rack crush bucket, not a hardcoded chassis/host.
-            osds_ok_rack = get_osds_on_same_host(all_osds_rack1[0], rados_obj)
             expected = OsdOkToUpgradeCommandOutput(
                 ok_to_upgrade=True,
                 all_osds_upgraded=False,
@@ -1194,8 +1191,14 @@ def run(ceph_cluster, **kw):
 
             all_osds_host0 = rados_obj.collect_osd_daemon_ids(host0)
             osd_id = all_osds_host0[0]
-            all_osds_rack1 = rados_obj.collect_osd_daemon_ids("rack1")
             all_osds_chassis1 = rados_obj.collect_osd_daemon_ids("chassis1")
+            all_osds_rack1, all_osds_host = select_osds_for_rack_ok_to_upgrade(
+                "rack1", rados_obj, "host"
+            )
+            # Host FD: chassis ok-to-upgrade selects one host under that chassis
+            _, all_osds_host_in_chassis1 = select_osds_for_rack_ok_to_upgrade(
+                "chassis1", rados_obj, "host"
+            )
 
             log.info(
                 "Step 2: Run ok-to-upgrade (max=100) for osd bucket and verify output"
@@ -1245,14 +1248,11 @@ def run(ceph_cluster, **kw):
                 rados_obj=rados_obj,
                 max=MAX_FLAG_LARGE,
             ).execute()
-            # Host FD: ok-to-upgrade selects OSDs from the host of the first OSD
-            # in the crush bucket, not necessarily host0.
-            osds_ok_rack = get_osds_on_same_host(all_osds_rack1[0], rados_obj)
             expected = OsdOkToUpgradeCommandOutput(
                 ok_to_upgrade=True,
                 all_osds_upgraded=False,
                 osds_in_crush_bucket=all_osds_rack1,
-                osds_ok_to_upgrade=osds_ok_rack,
+                osds_ok_to_upgrade=all_osds_host,
                 osds_upgraded=[],
                 bad_no_version=[],
             )
@@ -1268,12 +1268,11 @@ def run(ceph_cluster, **kw):
                 rados_obj=rados_obj,
                 max=MAX_FLAG_LARGE,
             ).execute()
-            osds_ok_chassis = get_osds_on_same_host(all_osds_chassis1[0], rados_obj)
             expected = OsdOkToUpgradeCommandOutput(
                 ok_to_upgrade=True,
                 all_osds_upgraded=False,
                 osds_in_crush_bucket=all_osds_chassis1,
-                osds_ok_to_upgrade=osds_ok_chassis,
+                osds_ok_to_upgrade=all_osds_host_in_chassis1,
                 osds_upgraded=[],
                 bad_no_version=[],
             )
@@ -1299,7 +1298,7 @@ def run(ceph_cluster, **kw):
             )
             assert expected == actual
             log.info(
-                "Step 3: Run ok-to-upgrade (max=2) for host bucket and verify output"
+                "Step 7: Run ok-to-upgrade (max=2) for host bucket and verify output"
             )
             sorted_osds = sort_osds_by_increasing_pg_count(all_osds_host0, rados_obj)
             rados_obj.wait_for_clean_pg_sets()
@@ -1319,9 +1318,10 @@ def run(ceph_cluster, **kw):
             )
             assert expected == actual
             log.info(
-                "Step 4: Run ok-to-upgrade (max=2) for rack bucket and verify output"
+                "Step 8: Run ok-to-upgrade (max=2) for rack bucket and verify output"
             )
-            sorted_osds = sort_osds_by_increasing_pg_count(all_osds_host0, rados_obj)
+            # Host FD: max applies within the selected host, not across the rack.
+            sorted_osds = sort_osds_by_increasing_pg_count(all_osds_host, rados_obj)
             rados_obj.wait_for_clean_pg_sets()
             actual = OsdOkToUpgradeCommand(
                 crush_bucket="rack1",
@@ -1348,9 +1348,12 @@ def run(ceph_cluster, **kw):
             ), f"Expected {len(expected['osds_ok_to_upgrade'])} OSDs, got {len(actual['osds_ok_to_upgrade'])}"
 
             log.info(
-                "Step 5: Run ok-to-upgrade (max=2) for chassis bucket and verify output"
+                "Step 9: Run ok-to-upgrade (max=2) for chassis bucket and verify output"
             )
-            sorted_osds = sort_osds_by_increasing_pg_count(all_osds_chassis1, rados_obj)
+            # Host FD: max applies within the selected host under the chassis.
+            sorted_osds = sort_osds_by_increasing_pg_count(
+                all_osds_host_in_chassis1, rados_obj
+            )
             rados_obj.wait_for_clean_pg_sets()
             actual = OsdOkToUpgradeCommand(
                 crush_bucket="chassis1",
@@ -1714,62 +1717,102 @@ class CrushRule:
         log.info("Modified crush rule failure domains to %s", new_failure_domain)
 
 
-def get_osds_on_same_host(
-    osd_id: int, rados_obj: RadosOrchestrator
-) -> List[int]:
-    """
-    Return all OSD IDs that share a host with the given OSD.
-
-    Used when ok-to-upgrade selects OSDs from the host of the first OSD listed
-    in a multi-host CRUSH bucket (e.g. rack) under a host/chassis failure domain.
-    """
-    host = rados_obj.fetch_host_node(daemon_type="osd", daemon_id=str(osd_id))
-    if host is None:
-        raise Exception(f"Could not find host node for osd.{osd_id}")
-    osds = rados_obj.collect_osd_daemon_ids(host)
-    log.info(
-        "OSDs on same host as osd.%s (%s): %s",
-        osd_id,
-        host.hostname,
-        osds,
-    )
-    return osds
-
-
 def select_chassis_osds_for_rack_ok_to_upgrade(
     rack_bucket: str, rados_obj: RadosOrchestrator
 ) -> Tuple[List[int], List[int]]:
     """
     Select chassis OSDs for rack ok-to-upgrade under a chassis failure domain.
 
-    Chassis FD: ok-to-upgrade for a rack selects the chassis of the OSD with
-    the fewest PGs (first after ascending PG-count sort).
+    Thin wrapper around ``select_osds_for_rack_ok_to_upgrade`` with
+    ``bucket_type="chassis"``.
+    """
+    return select_osds_for_rack_ok_to_upgrade(rack_bucket, rados_obj, "chassis")
+
+
+def select_osds_for_rack_ok_to_upgrade(
+    parent_bucket: str, rados_obj: RadosOrchestrator, bucket_type: str
+) -> Tuple[List[int], List[int]]:
+    """
+    Select OSDs for ok-to-upgrade under a given failure-domain bucket type.
+
+    ok-to-upgrade for ``parent_bucket`` (e.g. rack or chassis) selects the
+    ``bucket_type`` child that contains the OSD with the fewest PGs (first after
+    ascending PG-count sort).
+
+    Args:
+        parent_bucket: CRUSH parent bucket name (e.g. ``rack1``, ``chassis1``).
+        rados_obj: RadosOrchestrator used for tree/OSD queries.
+        bucket_type: CRUSH bucket type to select under the parent (e.g. ``host``,
+            ``chassis``).
 
     Returns:
-        (sorted_rack_osds, selected_chassis_osds)
+        (sorted_parent_osds, selected_bucket_osds)
     """
     all_osds_rack = sort_osds_by_increasing_pg_count(
-        rados_obj.collect_osd_daemon_ids(rack_bucket), rados_obj
+        rados_obj.collect_osd_daemon_ids(parent_bucket), rados_obj
     )
-    all_osds_chassis1 = rados_obj.collect_osd_daemon_ids("chassis1")
-    all_osds_chassis2 = rados_obj.collect_osd_daemon_ids("chassis2")
+    # Map each bucket of bucket_type under parent_bucket -> its OSD IDs
+    # e.g. { "chassis1": [0,1,2,3], "chassis2": [4,5,6,7] }
+    # or   { "node1-installer": [0,1,2,3], "node2": [4,5,6,7] }
+    osds_per_bucket = _osds_per_bucket_under_rack(
+        rack_bucket=parent_bucket, bucket_type=bucket_type, rados_obj=rados_obj
+    )
+
     first_osd = all_osds_rack[0]
-    if first_osd in all_osds_chassis1:
-        all_osds_chassis = all_osds_chassis1
-    elif first_osd in all_osds_chassis2:
-        all_osds_chassis = all_osds_chassis2
-    else:
+    all_osds_bucket = None
+    for _bucket, osds in osds_per_bucket.items():
+        if first_osd in osds:
+            all_osds_bucket = sort_osds_by_increasing_pg_count(osds, rados_obj)
+            break
+
+    if all_osds_bucket is None:
         raise Exception(
-            f"osd.{first_osd} not found in chassis1 or chassis2 "
-            f"(chassis1={all_osds_chassis1}, chassis2={all_osds_chassis2})"
+            f"osd.{first_osd} not found in any '{bucket_type}' bucket under "
+            f"{parent_bucket} (buckets={osds_per_bucket})"
         )
+
     log.info(
-        "First OSD in %s by PG count is osd.%s; using chassis OSDs: %s",
-        rack_bucket,
+        "First OSD in %s by PG count is osd.%s; using %s OSDs: %s",
+        parent_bucket,
         first_osd,
-        all_osds_chassis,
+        bucket_type,
+        all_osds_bucket,
     )
-    return all_osds_rack, all_osds_chassis
+    return all_osds_rack, all_osds_bucket
+
+
+def _osds_per_bucket_under_rack(
+    rack_bucket: str, bucket_type: str, rados_obj: RadosOrchestrator
+) -> Dict[str, List[int]]:
+    """
+    Return ``{bucket_name: [osd_ids...]}`` for every CRUSH bucket of
+    ``bucket_type`` that is a descendant of ``rack_bucket`` (any parent).
+    """
+    osd_tree = rados_obj.run_ceph_command(cmd="ceph osd tree")
+    nodes_by_id = {node["id"]: node for node in osd_tree.get("nodes", [])}
+    rack_node = next(
+        (node for node in nodes_by_id.values() if node.get("name") == rack_bucket),
+        None,
+    )
+    if rack_node is None:
+        raise Exception(f"CRUSH bucket '{rack_bucket}' not found in osd tree")
+
+    bucket_names: List[str] = []
+
+    def _collect(node_id: int) -> None:
+        node = nodes_by_id.get(node_id)
+        if node is None:
+            return
+        if node.get("type") == bucket_type:
+            bucket_names.append(node["name"])
+            return
+        for child_id in node.get("children", []):
+            _collect(child_id)
+
+    for child_id in rack_node.get("children", []):
+        _collect(child_id)
+
+    return {name: rados_obj.collect_osd_daemon_ids(name) for name in bucket_names}
 
 
 def sort_osds_by_increasing_pg_count(
