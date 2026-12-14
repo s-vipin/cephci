@@ -124,6 +124,7 @@ def run(ceph_cluster, **kw):
         "client_node": client_node,
         "mon_obj": mon_obj,
         "mon_election_obj": mon_election_obj,
+        "rhbuild": rhbuild,
     }
     start_time = get_cluster_timestamp(rados_obj.node)
     log.debug(f"Test workflow started. Start time: {start_time}")
