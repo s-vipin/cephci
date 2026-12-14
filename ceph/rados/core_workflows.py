@@ -7528,7 +7528,7 @@ EOF"""
             )
 
         # Brief settle so kernel mount does not hit "no mds is up" while FS is still joining.
-        time.sleep(30)
+        time.sleep(15)
 
         log.info(f"Mounting CephFS at {mount_path}")
         client_node.exec_command(
