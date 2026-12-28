@@ -6,15 +6,23 @@ from typing import List
 
 from looseversion import LooseVersion
 
-from ceph.ceph import CephNode
+from ceph.ceph import CephNode, CommandFailed
 from ceph.ceph_admin import CephAdmin
 from ceph.rados.core_workflows import RadosOrchestrator
 from ceph.rados.crushtool_workflows import CrushToolWorkflows
 from ceph.rados.mgr_workflows import MgrWorkflows
+from ceph.rados.osd_ok_to_stop_utils import (
+    OkToStopSnapshot,
+    log_step,
+    log_test_steps,
+)
 from ceph.rados.osd_ok_to_upgrade_utils import (
     OsdOkToUpgradeCommand,
     OsdOkToUpgradeCommandOutput,
+    derive_distinct_ceph_version,
+    discover_crush_buckets,
     execute_negative_scenario,
+    verify_ok_to_upgrade_batch_safety,
 )
 from ceph.rados.utils import get_cluster_timestamp
 from tests.rados.monitor_configurations import MonConfigMethods
@@ -63,6 +71,15 @@ def run(ceph_cluster, **kw):
         scenario6: Convergence factor. Step 1: Set mgr debug, get active mgr. Step 2: Create
             CRUSH rule and pool. Step 3: For each factor (0.9, 0.8, 0.1) set config, run
             ok-to-upgrade for host, validate mgr log convergence.
+        scenario11: Batch safety, regression coverage for IBMCEPH-23179 (mgr: osd
+            ok-to-[stop|upgrade] skips PGs whose last acting OSD is not in the set).
+            Step 1: Create CRUSH rule (osd FD) and pool, wait for PGs clean.
+            Step 2: Derive a target version distinct from the running one, discover
+            host/rack/chassis buckets and build the pg dump oracle; at least one bucket
+            must hold two acting members of the same PG (the regime the regression
+            bites in). Step 3: For every bucket run ok-to-upgrade and verify the
+            returned OSD batch never leaves a PG below min_size (the batch maximizer
+            uses the same _check_offlines_pgs() that the hotfix fixed).
     """
     log.info(
         "Test ceph osd ok-to-upgrade command. Scenarios: %s",
@@ -105,13 +122,23 @@ def run(ceph_cluster, **kw):
                 return 1
 
         osd_hosts: List[CephNode] = ceph_cluster.get_nodes(role="osd")
-        host0 = [host_ob for host_ob in osd_hosts if "installer" in host_ob.hostname][0]
-        log.info("============== crush heirarchy =================")
-        rados_obj.client.exec_command(
-            cmd="ceph orch host ls -f yaml", pretty_print=True
+        # Clusters deployed with a plain hostname (e.g. ci-vipin-umbrella-node1)
+        # do not carry the "installer" substring; fall back to the first OSD
+        # host. host0 is only consumed by the failure-domain scenarios.
+        host0 = next(
+            (host_ob for host_ob in osd_hosts if "installer" in host_ob.hostname),
+            osd_hosts[0] if osd_hosts else None,
         )
-
-        rados_obj.client.exec_command(cmd="ceph osd tree", pretty_print=True)
+        log.info("============== crush heirarchy =================")
+        # Informational dumps only: run as root (the client's SSH user has no
+        # ceph.conf on reuse clusters) and never let them fail the run.
+        for info_cmd in ("ceph orch host ls -f yaml", "ceph osd tree"):
+            try:
+                rados_obj.client.exec_command(
+                    cmd=info_cmd, pretty_print=True, sudo=True, check_ec=False
+                )
+            except Exception as err:
+                log.warning(f"Unable to log '{info_cmd}': {err}")
         log.info("=============================================")
 
         mon_config_method.set_config(
@@ -1483,22 +1510,198 @@ def run(ceph_cluster, **kw):
             assert expected == actual
             log.info("Scenario 10 passed: OSD failure domain with max=100")
 
-        elif "negative" in scenarios:
-            log.info("=" * 80)
-            log.info("Negative scenarios : ceph osd ok-to-upgrade error handling")
-            log.info("Step 1. max value must be non-negative")
-            log.info(
-                "Step 2. crush bucket type must be rack/chassis/host/osd, not root"
-            )
-            log.info("Step 3. non-existent crush bucket")
-            log.info("Step 4. invalid Ceph version format")
-            log.info("Step 5. missing required ceph_version parameter")
-            log.info("Step 6. crush bucket with no OSDs (has no children)")
-            log.info("=" * 80)
+        elif "scenario11" in scenarios:
+            steps = [
+                "Create the test pool with a dedicated crush rule (failure"
+                " domain osd) and wait for all PGs to be active+clean",
+                "Derive an upgrade target version distinct from the running"
+                " version, discover the host/rack/chassis buckets and build"
+                " the pg dump oracle",
+                "For every bucket: run 'ceph osd ok-to-upgrade' and verify the"
+                " returned OSD batch never leaves any PG below min_size"
+                " (regression coverage for IBMCEPH-23179)",
+                "Run 'ceph osd ok-to-upgrade' with the RUNNING version - all"
+                " OSDs of the bucket must report as already upgraded (empty"
+                " batch)",
+            ]
+            log_test_steps(steps)
 
-            log.info("Negative scenario 1: max value must be non-negative")
+            log_step(1, steps[0])
+            pool_name = "ok-to-upgrade-batch-safety"
+            scenario11_pg_num = config.get("scenario11_pg_num", 128)
+            # A dedicated crush rule keeps the run safe on shared clusters:
+            # create_pool_with_failure_domain() rewrites the failure domain of
+            # every rule in the crush map and would remap all existing PGs.
+            if erasure_coded_pool:
+                assert rados_obj.create_erasure_pool(
+                    pool_name=pool_name,
+                    k=ec_k,
+                    m=ec_m,
+                    pg_num=scenario11_pg_num,
+                    pg_num_min=scenario11_pg_num,
+                    disable_pg_autoscale=True,
+                    **{"crush-failure-domain": "osd"},
+                ), f"Failed to create EC pool {pool_name}"
+                crush_rule = None
+            else:
+                rule_name = f"rule_{pool_name}_osd_fd"
+                rados_obj.client.exec_command(
+                    cmd=(
+                        f"ceph osd crush rule create-replicated "
+                        f"{rule_name} default osd"
+                    ),
+                    sudo=True,
+                )
+                crush_rule = _DedicatedCrushRule(rule_name, rados_obj)
+                assert rados_obj.create_pool(
+                    pool_name=pool_name,
+                    pg_num=scenario11_pg_num,
+                    pg_num_min=scenario11_pg_num,
+                    crush_rule=rule_name,
+                    disable_pg_autoscale=True,
+                    app_name="rados",
+                ), f"Failed to create replicated pool {pool_name}"
+            rados_obj.wait_for_clean_pg_sets()
+
+            log_step(2, steps[1])
+            target_version = derive_distinct_ceph_version(rados_obj)
+            log.info(
+                "Target upgrade version (must differ from the running version "
+                "so that no OSD counts as upgraded): %s",
+                target_version,
+            )
+            buckets = discover_crush_buckets(rados_obj)
+            assert buckets, "No host/rack/chassis crush buckets with OSDs found"
+            log.info("Buckets to verify (%d): %s", len(buckets), sorted(buckets))
+
+            snapshot = OkToStopSnapshot.build(rados_obj)
+            # Coverage sanity: at least one bucket must hold two or more
+            # acting members of the same PG - the regime the IBMCEPH-23179
+            # regression bites in (a batch from such a bucket can leave a PG
+            # below min_size when the skip bug is present).
+            multi_member_buckets = [
+                bucket_name
+                for bucket_name, bucket_osds in buckets.items()
+                if any(
+                    len(snapshot.pg_acting(pgid) & set(bucket_osds)) >= 2
+                    for pgid in snapshot.pg_stats
+                )
+            ]
+            assert multi_member_buckets, (
+                "No bucket holds two acting members of the same PG; the batch "
+                "safety verification cannot exercise the IBMCEPH-23179 "
+                "regime on this cluster layout"
+            )
+            log.info(
+                "Buckets holding >= 2 acting members of one PG: %s",
+                sorted(multi_member_buckets),
+            )
+
+            log_step(3, steps[2])
+            for bucket_name in sorted(buckets):
+                bucket_osds = buckets[bucket_name]
+                log.info("-" * 80)
+                log.info("Bucket %s (OSDs: %s)", bucket_name, bucket_osds)
+                actual, snapshot = verify_ok_to_upgrade_batch_safety(
+                    rados_obj,
+                    crush_bucket=bucket_name,
+                    target_version=target_version,
+                    snapshot=snapshot,
+                )
+                assert set(actual.osds_in_crush_bucket) == set(bucket_osds), (
+                    f"ok-to-upgrade enumerated unexpected OSDs for bucket "
+                    f"{bucket_name}: expected {bucket_osds}, "
+                    f"got {actual.osds_in_crush_bucket}"
+                )
+                max_overlap = max(
+                    (
+                        len(snapshot.pg_acting(pgid) & set(bucket_osds))
+                        for pgid in snapshot.pg_stats
+                    ),
+                    default=0,
+                )
+                log.info(
+                    "Bucket %s verified: batch=%s, upgraded=%s (bucket holds "
+                    "up to %d acting members of a single PG)",
+                    bucket_name,
+                    actual.osds_ok_to_upgrade,
+                    actual.osds_upgraded,
+                    max_overlap,
+                )
+
+            log.info(
+                "Scenario 11 passed: ok-to-upgrade batches are safe for all "
+                "%d buckets",
+                len(buckets),
+            )
+
+            log_step(
+                4,
+                "Run ok-to-upgrade with the RUNNING version - all OSDs of the"
+                " bucket must report as already upgraded (empty batch)",
+            )
+            current_version = get_ceph_version_from_cluster(rados_obj.client)
+            first_bucket = sorted(buckets)[0]
+            try:
+                current_result = OsdOkToUpgradeCommand(
+                    crush_bucket=first_bucket,
+                    ceph_version=current_version,
+                    rados_obj=rados_obj,
+                ).execute(ignore_errors=True)
+            except CommandFailed as err:
+                # Dev builds without an RPM style version string
+                # (X.Y.Z-N.el{N}cp / X.Y.Z-N-gHASH) are rejected by the
+                # version validator; the all-upgraded semantics cannot be
+                # exercised on such builds (manual validation F12).
+                if "Invalid Ceph version" in str(err):
+                    log.warning(
+                        "Running version %r is rejected by the ok-to-upgrade "
+                        "version validator; skipping the all-upgraded check "
+                        "(covered by scenario5 on RPM builds)",
+                        current_version,
+                    )
+                    current_result = None
+                else:
+                    raise
+            if current_result is not None:
+                assert current_result.all_osds_upgraded is True, (
+                    f"ok-to-upgrade with the running version {current_version!r} "
+                    f"did not report all OSDs as upgraded:\n{current_result}"
+                )
+                assert current_result.osds_ok_to_upgrade == [], (
+                    f"ok-to-upgrade with the running version must return an "
+                    f"empty batch:\n{current_result}"
+                )
+                assert current_result.ok_to_upgrade is False, (
+                    f"ok-to-upgrade with the running version must report "
+                    f"ok_to_upgrade=false:\n{current_result}"
+                )
+                log.info(
+                    "Current-version check on bucket %s: all_osds_upgraded=True, "
+                    "empty batch, ok_to_upgrade=False (note: ok-to-upgrade "
+                    "signals this with rc=0 unlike ok-to-stop's EBUSY)",
+                    first_bucket,
+                )
+
+        elif "negative" in scenarios:
+            steps = [
+                "Collect the OSD ids for the negative checks",
+                "Verify a negative 'max' value is rejected ('max' must be"
+                " non-negative)",
+                "Verify a root crush bucket ('default') is rejected (valid"
+                " types are rack/chassis/host/osd)",
+                "Verify a non-existent crush bucket is rejected",
+                "Verify an invalid Ceph version format is rejected",
+                "Verify a missing ceph_version parameter is rejected",
+                "Verify a crush bucket with no OSDs (has no children) is" " rejected",
+            ]
+            log_test_steps(steps)
+
+            log_step(1, steps[0])
             in_osds = rados_obj.get_osd_list(status="in")
             osd_id = in_osds[0]
+
+            log_step(2, steps[1])
             execute_negative_scenario(
                 command=OsdOkToUpgradeCommand(
                     crush_bucket=f"osd.{osd_id}",
@@ -1510,9 +1713,7 @@ def run(ceph_cluster, **kw):
             )
             log.debug("Passed: max=-100 rejected as expected")
 
-            log.info(
-                "Negative scenario 2: crush bucket type must be rack/chassis/host/osd, not root"
-            )
+            log_step(3, steps[2])
             execute_negative_scenario(
                 command=OsdOkToUpgradeCommand(
                     crush_bucket="default",
@@ -1523,7 +1724,7 @@ def run(ceph_cluster, **kw):
             )
             log.debug("Passed: root bucket 'default' rejected as expected")
 
-            log.info("Negative scenario 3: non-existent crush bucket")
+            log_step(4, steps[3])
             execute_negative_scenario(
                 command=OsdOkToUpgradeCommand(
                     crush_bucket="test",
@@ -1534,7 +1735,7 @@ def run(ceph_cluster, **kw):
             )
             log.debug("Passed: non-existent bucket rejected as expected")
 
-            log.info("Negative scenario 4: invalid Ceph version format")
+            log_step(5, steps[4])
             execute_negative_scenario(
                 command=OsdOkToUpgradeCommand(
                     crush_bucket="test", ceph_version="garbage", rados_obj=rados_obj
@@ -1543,7 +1744,7 @@ def run(ceph_cluster, **kw):
             )
             log.debug("Passed: garbage version rejected as expected")
 
-            log.info("Negative scenario 5: missing required ceph_version parameter")
+            log_step(6, steps[5])
             execute_negative_scenario(
                 command=OsdOkToUpgradeCommand(
                     crush_bucket="test", ceph_version="", rados_obj=rados_obj
@@ -1552,7 +1753,7 @@ def run(ceph_cluster, **kw):
             )
             log.debug("Passed: empty version rejected as expected")
 
-            log.info("Negative scenario 6: crush bucket with no OSDs (has no children)")
+            log_step(7, steps[6])
             rados_obj.run_ceph_command(cmd="ceph osd crush add-bucket rack11 rack")
             execute_negative_scenario(
                 command=OsdOkToUpgradeCommand(
@@ -1697,6 +1898,31 @@ class CrushRule:
             raise Exception("Failed to set crush map binary")
 
         log.info("Modified crush rule failure domains to %s", new_failure_domain)
+
+
+class _DedicatedCrushRule:
+    """Handle for a dedicated crush rule created directly on the cluster.
+
+    Unlike CrushRule (which rewrites the failure domain of every rule in
+    the crush map via crushtool), this leaves all other rules untouched;
+    remove() only deletes the dedicated rule itself.
+    """
+
+    def __init__(self, rule_name: str, rados_obj: RadosOrchestrator):
+        self.rule_name = rule_name
+        self.rados_obj = rados_obj
+
+    def remove(self):
+        """Delete the dedicated crush rule (best effort)."""
+        log.debug("Removing crush rule: %s", self.rule_name)
+        try:
+            self.rados_obj.client.exec_command(
+                cmd=f"ceph osd crush rule rm {self.rule_name}",
+                sudo=True,
+                check_ec=False,
+            )
+        except Exception as err:
+            log.error(f"Failed to remove crush rule {self.rule_name}: {err}")
 
 
 def sort_osds_by_increasing_pg_count(
