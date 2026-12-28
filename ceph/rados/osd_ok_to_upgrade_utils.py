@@ -8,20 +8,35 @@ Parameters:
     crush_bucket: Valid CRUSH bucket of type osd, host, chassis, or rack.
     ceph_version: Valid short ceph version (e.g. 20.2.0-abc).
     max: (Optional) Maximum number of OSDs to select for upgrade.
+
+The helpers at the bottom add batch safety verification for
+IBMCEPH-23179 (mgr: osd ok-to-[stop|upgrade] skips PGs whose last acting
+OSD is not in the set): 'osd ok-to-upgrade' builds its OSD batch with the
+same DaemonServer::_check_offlines_pgs() that the hotfix fixed, so every
+batch it returns is verified against a client side oracle computed from
+'ceph osd dump' and 'ceph pg dump'.
 """
 
+import re
 import time
 from dataclasses import dataclass
+from typing import Optional, Tuple
 
 from ceph.ceph import CommandFailed
 from ceph.rados.core_workflows import RadosOrchestrator
+from ceph.rados.osd_ok_to_stop_utils import OkToStopSnapshot
 from utility.log import Log
+from utility.utils import get_ceph_version_from_cluster
 
 log = Log(__name__)
 
 # Constants for retry logic
 MAX_RETRY_ATTEMPTS = 3
 RETRY_SLEEP_SECONDS = 10
+
+# Fallback target version for the batch safety verification (mirrors
+# DEFAULT_CEPH_VERSION of tests/rados/test_ok_to_upgrade.py)
+FALLBACK_CEPH_VERSION = "20.2.1-120.el9cp"
 
 
 @dataclass(frozen=True)
@@ -236,3 +251,157 @@ def execute_negative_scenario(
     except Exception as e:
         log.error("Unexpected exception in negative scenario: %s", e)
         raise Exception(e) from e
+
+
+def discover_crush_buckets(
+    rados_obj: RadosOrchestrator, bucket_types=("host", "rack", "chassis")
+) -> dict:
+    """Map crush bucket names of the given types to their OSD ids.
+
+    Used by the ok-to-upgrade batch safety verification (IBMCEPH-23179) to
+    enumerate every bucket whose OSD batch has to be checked against the
+    pg dump oracle.
+
+    Args:
+        rados_obj: RadosOrchestrator instance
+        bucket_types: crush bucket types to enumerate
+
+    Returns:
+        Dict of {bucket_name: sorted OSD ids} for every bucket of the given
+        types that hosts at least one OSD
+    """
+    tree = rados_obj.run_ceph_command(cmd="ceph osd tree")
+    nodes_by_id = {node["id"]: node for node in tree.get("nodes", [])}
+
+    def _collect_osds(node_id) -> set:
+        node = nodes_by_id.get(node_id)
+        if node is None:
+            return set()
+        if node.get("type") == "osd":
+            return {int(node["id"])}
+        osds = set()
+        for child in node.get("children") or []:
+            osds |= _collect_osds(child)
+        return osds
+
+    buckets = {}
+    for node in tree.get("nodes", []):
+        if node.get("type") in bucket_types:
+            osds = _collect_osds(node["id"])
+            if osds:
+                buckets[str(node["name"])] = sorted(osds)
+    log.debug("Discovered crush buckets: %s", buckets)
+    return buckets
+
+
+def derive_distinct_ceph_version(rados_obj: RadosOrchestrator) -> str:
+    """Return a well-formed ceph version that differs from the running one.
+
+    'ceph osd ok-to-upgrade' treats OSDs already at the target version as
+    upgraded and excludes them from the batch. The batch safety verification
+    therefore needs a target version no running OSD reports. The running
+    version's patch level is bumped so the result is always distinct yet
+    well-formed (e.g. '20.2.1-405.8.el9cp' -> '20.2.2-0.el9cp').
+
+    Args:
+        rados_obj: RadosOrchestrator instance (needs .client)
+
+    Returns:
+        Short ceph version string distinct from the running version
+    """
+    version = get_ceph_version_from_cluster(rados_obj.client)
+    if version:
+        match = re.match(r"(\d+)\.(\d+)\.(\d+)-(\d+)", str(version))
+        if match:
+            derived = (
+                f"{match.group(1)}.{match.group(2)}.{int(match.group(3)) + 1}"
+                f"-0.el9cp"
+            )
+            if derived != version:
+                log.info("Derived distinct upgrade target version: %s", derived)
+                return derived
+    log.warning(
+        "Unable to derive a distinct version from %r; falling back to %s",
+        version,
+        FALLBACK_CEPH_VERSION,
+    )
+    return FALLBACK_CEPH_VERSION
+
+
+def _assert_batch_safety(
+    result: OsdOkToUpgradeCommandOutput, snapshot: OkToStopSnapshot
+) -> None:
+    """Assert that an ok-to-upgrade batch never leaves a PG below min_size."""
+    batch = result.osds_ok_to_upgrade
+    assert result.all_osds_upgraded is False, (
+        "Every OSD in the bucket already reports the target version, so the "
+        "batch safety verification is vacuous. Use a target version that "
+        f"differs from the running one.\n{result}"
+    )
+    assert (
+        result.ok_to_upgrade is True and batch
+    ), f"ok-to-upgrade reported no upgradable OSDs for the bucket.\n{result}"
+    assert set(batch) <= set(result.osds_in_crush_bucket), (
+        f"The batch {batch} contains OSDs outside the crush bucket "
+        f"{result.osds_in_crush_bucket}.\n{result}"
+    )
+    assert not (
+        set(batch) & set(result.osds_upgraded)
+    ), f"The batch {batch} contains OSDs that are already upgraded.\n{result}"
+    _, expected_bad = snapshot.evaluate(batch)
+    assert not expected_bad, (
+        f"The ok-to-upgrade batch {batch} would leave the PGs "
+        f"{sorted(expected_bad)} below min_size - regression of "
+        f"IBMCEPH-23179 (the batch maximizer skips PGs whose last acting "
+        f"OSD is not in the checked set).\n{result}"
+    )
+
+
+def verify_ok_to_upgrade_batch_safety(
+    rados_obj: RadosOrchestrator,
+    crush_bucket: str,
+    target_version: str,
+    snapshot: Optional[OkToStopSnapshot] = None,
+) -> Tuple[OsdOkToUpgradeCommandOutput, OkToStopSnapshot]:
+    """Run ok-to-upgrade for a bucket and verify the returned batch's safety.
+
+    Regression coverage for IBMCEPH-23179: 'osd ok-to-upgrade' builds its
+    OSD batch (_maximize_ok_to_upgrade_set) with _check_offlines_pgs().
+    Pre-fix, a PG whose *last* acting OSD was outside the candidate set was
+    silently skipped, so the batch could include an OSD combination that
+    leaves PGs below min_size. Post-fix every returned batch must be safe
+    per the pg dump based oracle.
+
+    Args:
+        rados_obj:      RadosOrchestrator instance
+        crush_bucket:   bucket to run ok-to-upgrade for
+        target_version: upgrade target version (must differ from the running
+                        version so that no OSD counts as already upgraded)
+        snapshot:       reusable oracle snapshot; rebuilt automatically when
+                        the first comparison fails (the PG map may drift)
+
+    Returns:
+        Tuple of the verified OsdOkToUpgradeCommandOutput and the snapshot
+        used, so callers can reuse a refreshed snapshot for subsequent
+        verifications.
+    """
+    snap = snapshot if snapshot is not None else OkToStopSnapshot.build(rados_obj)
+    result = OsdOkToUpgradeCommand(
+        crush_bucket=crush_bucket, ceph_version=target_version, rados_obj=rados_obj
+    ).execute(ignore_errors=True)
+    log.info("ok-to-upgrade batch for %s: %s", crush_bucket, result.osds_ok_to_upgrade)
+    try:
+        _assert_batch_safety(result, snap)
+    except AssertionError:
+        log.warning(
+            "Batch safety mismatch - refreshing the PG dump and retrying the "
+            "verification once before failing"
+        )
+        snap = OkToStopSnapshot.build(rados_obj)
+        result = OsdOkToUpgradeCommand(
+            crush_bucket=crush_bucket,
+            ceph_version=target_version,
+            rados_obj=rados_obj,
+        ).execute(ignore_errors=True)
+        _assert_batch_safety(result, snap)
+    return result, snap
