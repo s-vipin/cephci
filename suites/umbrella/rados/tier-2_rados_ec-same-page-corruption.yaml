@@ -1,0 +1,181 @@
+# =============================================================================
+# Suite: IBMCEPH-21941 - Fast EC same-page two-write data corruption
+# =============================================================================
+# Bug: In EC pools with ec_optimizations, a single OSD op containing two
+# non-adjacent writes into the same 4K shard page, where the gap has nothing
+# to read (past old EOF or above a same-op truncate), silently zeroes the
+# LOWER extent via pad_and_rebuild_to_ec_align(). The corruption is SILENT:
+# write returns success, cluster reports healthy, scrub cannot detect it.
+#
+# Expected: PRE-FIX triggers FAIL (corrupt); FIXED (21.1.1-14+) all PASS.
+# Refs: tracker.ceph.com/issues/80963, PR #72139, backport PR #73835
+# Jira: IBMCEPH-21941
+# =============================================================================
+# Test patterns:
+# ┌────┬──────────┬────────────────────────────────────────────────┐
+# │ #  │Interface │ Pattern                                         │
+# ├────┼──────────┼────────────────────────────────────────────────┤
+# │ 1  │librados  │ create2: write(0~512)+write(1024~512), one op  │
+# │ 2  │librados  │ create2b: write(100~200)+write(1000~300), one op│
+# │ 3  │librados  │ trunc: truncate(512)+write(1024~512), one op   │
+# │ 4  │librados  │ CONTROL sep2: same writes as two separate ops  │
+# │ 5  │librados  │ CONTROL prefill2: page pre-filled, then one op │
+# │ 6  │librbd    │ copy-up + user write at 1024 (gap)             │
+# │ 7  │librbd    │ CONTROL: copy-up + write at 512 (adjacent)     │
+# └────┴──────────┴────────────────────────────────────────────────┘
+# =============================================================================
+
+tests:
+  - test:
+      name: setup install pre-requisistes
+      desc: Setup phase to deploy the required pre-requisites.
+      module: install_prereq.py
+      abort-on-fail: true
+
+  - test:
+      name: cluster deployment
+      desc: Execute the cluster deployment workflow.
+      module: test_cephadm.py
+      abort-on-fail: true
+      config:
+        verify_cluster_health: true
+        steps:
+          - config:
+              command: bootstrap
+              service: cephadm
+              base_cmd_args:
+                verbose: true
+              args:
+                mon-ip: node1
+                log-to-file: true
+
+  - test:
+      name: Add host
+      desc: Add new host node with IP address
+      module: test_host.py
+      config:
+        command: add_hosts
+        service: host
+        args:
+          nodes:
+            - node1
+            - node2
+            - node3
+            - node4
+          attach_ip_address: true
+          labels: apply-all-labels
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Mgr and Mon deployment
+      desc: Add Mgr and Mon daemons
+      module: test_cephadm.py
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              command: apply
+              service: mgr
+              args:
+                placement:
+                  label: mgr
+          - config:
+              command: apply
+              service: mon
+              args:
+                placement:
+                  label: mon
+
+  - test:
+      name: OSD deployment
+      desc: Add OSD services using spec file.
+      module: test_cephadm.py
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              command: apply_spec
+              service: orch
+              validate-spec-services: true
+              specs:
+                - service_type: osd
+                  service_id: osds
+                  placement:
+                    label: osd
+                  spec:
+                    data_devices:
+                      all: "true"
+
+  - test:
+      name: Configure client admin
+      desc: Configures client admin node on cluster
+      module: test_client.py
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.1
+        node: node5
+        install_packages:
+          - ceph-common
+        copy_admin_keyring: true
+        caps:
+          mon: "allow *"
+          osd: "allow *"
+          mds: "allow *"
+          mgr: "allow *"
+
+  - test:
+      name: Install Python rados and rbd bindings
+      desc: Install Python bindings for rados and rbd on client node
+      module: exec.py
+      config:
+        sudo: true
+        node: node5
+        commands:
+          - "dnf install -y python3-rados python3-rbd"
+
+  - test:
+      name: Enable logging to file
+      module: rados_prep.py
+      config:
+        log_to_file: true
+      desc: Change config options to enable logging to file
+
+  # =========================================================================
+  # IBMCEPH-21941: EC same-page two-write corruption tests
+  # =========================================================================
+
+  - test:
+      name: EC same-page corruption - k=2 m=1 (primary bug scenario)
+      module: test_ec_same_page_corruption.py
+      polarion-id: CEPH-83620446
+      abort-on-fail: false
+      config:
+        ec_k: 2
+        ec_m: 1
+        ec_pool_name: ec_bug_21941_k2m1_data
+        meta_pool_name: ec_bug_21941_k2m1_meta
+        profile_name: ec_bug_21941_k2m1_prof
+      desc: >
+        IBMCEPH-21941: Tests that EC pools with ec_optimizations do NOT
+        silently corrupt data when two non-adjacent writes land in the
+        same 4K shard page within a single OSD op. Tests via librados
+        compound WriteOp and librbd copy-up. PRE-FIX: triggers corrupt;
+        FIXED: all pass. Includes controls proving specificity.
+
+  - test:
+      name: EC same-page corruption - k=2 m=2 (different geometry)
+      module: test_ec_same_page_corruption.py
+      polarion-id: CEPH-83620446
+      abort-on-fail: false
+      config:
+        ec_k: 2
+        ec_m: 2
+        ec_pool_name: ec_bug_21941_k2m2_data
+        meta_pool_name: ec_bug_21941_k2m2_meta
+        profile_name: ec_bug_21941_k2m2_prof
+      desc: >
+        Same test with k=2 m=2 EC configuration to verify the fix works
+        across different EC geometries.
+

@@ -1,0 +1,140 @@
+# =============================================================================
+# Suite: IBMCEPH-21964/21965 - Balanced read + EIO -> OSD crash
+# =============================================================================
+# 21964: balanced READ on a replicated pool hitting an EIO-injected non-primary
+# replica crashes the pre-fix OSD: FAILED ceph_assert(is_primary()) in
+# rep_repair_primary_object(). FIX: OSD replies -EAGAIN (PR #70909/#73995).
+# 21965: balanced SPARSE_READ on an EC pool hitting an EIO-injected shard
+# crashes via do_sparse_read path. FIX: EAGAIN (PR #70909/#73996).
+# PRE-FIX: OSD crashes (num_up_osds drops). FIXED: no crash.
+# Refs: tracker.ceph.com/issues/76957, tracker.ceph.com/issues/79319
+# =============================================================================
+
+tests:
+  - test:
+      name: setup install pre-requisistes
+      desc: Setup phase to deploy the required pre-requisites.
+      module: install_prereq.py
+      abort-on-fail: true
+
+  - test:
+      name: cluster deployment
+      desc: Execute the cluster deployment workflow.
+      module: test_cephadm.py
+      abort-on-fail: true
+      config:
+        verify_cluster_health: true
+        steps:
+          - config:
+              command: bootstrap
+              service: cephadm
+              base_cmd_args:
+                verbose: true
+              args:
+                mon-ip: node1
+                log-to-file: true
+
+  - test:
+      name: Add host
+      desc: Add new host node with IP address
+      module: test_host.py
+      config:
+        command: add_hosts
+        service: host
+        args:
+          nodes:
+            - node1
+            - node2
+            - node3
+            - node4
+          attach_ip_address: true
+          labels: apply-all-labels
+      destroy-cluster: false
+      abort-on-fail: true
+
+  - test:
+      name: Mgr and Mon deployment
+      desc: Add Mgr and Mon daemons
+      module: test_cephadm.py
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              command: apply
+              service: mgr
+              args:
+                placement:
+                  label: mgr
+          - config:
+              command: apply
+              service: mon
+              args:
+                placement:
+                  label: mon
+
+  - test:
+      name: OSD deployment
+      desc: Add OSD services using spec file.
+      module: test_cephadm.py
+      abort-on-fail: true
+      config:
+        steps:
+          - config:
+              command: apply_spec
+              service: orch
+              validate-spec-services: true
+              specs:
+                - service_type: osd
+                  service_id: osds
+                  placement:
+                    label: osd
+                  spec:
+                    data_devices:
+                      all: "true"
+
+  - test:
+      name: Configure client admin
+      desc: Configures client admin node on cluster
+      module: test_client.py
+      abort-on-fail: true
+      config:
+        command: add
+        id: client.1
+        node: node5
+        install_packages:
+          - ceph-common
+          - gcc-c++
+          - libradospp-devel
+        copy_admin_keyring: true
+        caps:
+          mon: "allow *"
+          osd: "allow *"
+          mds: "allow *"
+          mgr: "allow *"
+
+  - test:
+      name: Enable logging to file
+      module: rados_prep.py
+      config:
+        log_to_file: true
+      desc: Change config options to enable logging to file
+
+  # =========================================================================
+  # IBMCEPH-21964/21965: balanced read + EIO -> OSD crash tests
+  # =========================================================================
+
+  - test:
+      name: Balanced read and sparse read EIO crash test
+      module: test_balanced_read_eio_crash.py
+      polarion-id: CEPH-83620446
+      abort-on-fail: false
+      config:
+        repl_pool_name: bug21964_repl
+        ec_pool_name: bug21965_ec
+        ec_profile_name: bug21965_prof
+      desc: >
+        IBMCEPH-21964/21965: Verifies that OSDs do NOT crash when balanced
+        reads hit EIO-injected replicas. Tests both the replicated pool
+        balanced-read path (21964) and the EC pool sparse-read path (21965).
+        PRE-FIX: OSD crashes with ceph_assert(is_primary()). FIXED: OSD
+        replies -EAGAIN and the client retries via the primary.
