@@ -18,7 +18,7 @@ tests:
         base_cmd_args:
           verbose: true
         args:
-          rhcs-version: 8.1
+          rhcs-version: 9.1
           platform: rhel-9
           release: released
           mon-ip: node1
@@ -227,7 +227,7 @@ tests:
         id: client.1 # client Id (<type>.<Id>)
         nodes:                            # client node
           - node17:
-              release: 8.1
+              release: 9.1
               tag: released
         install_packages:
           - ceph-common

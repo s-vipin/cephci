@@ -29,7 +29,7 @@ DEFAULT_PG_NUM = 4096
 DEFAULT_PG_NUM_MIN = 4096
 DEFAULT_EC_K = 2  # Erasure code data chunks
 DEFAULT_EC_M = 1  # Erasure code parity chunks
-DEFAULT_CEPH_VERSION = "20.2.1-120.el9cp"
+DEFAULT_CEPH_VERSION = "20.2.1-405.9.hotfix.IBMCEPH16254.el9cp"
 MAX_FLAG_SMALL = 2  # Small max value for testing
 MAX_FLAG_LARGE = 100  # Large max value for testing
 
@@ -469,7 +469,7 @@ def run(ceph_cluster, **kw):
             rados_obj.wait_for_clean_pg_sets()
             actual = OsdOkToUpgradeCommand(
                 crush_bucket="rack1",
-                ceph_version="20.2.1-120.el10cp",
+                ceph_version="20.2.1-405.9.hotfix.IBMCEPH16254.el9cp",
                 rados_obj=rados_obj,
             ).execute()
             expected = OsdOkToUpgradeCommandOutput(
